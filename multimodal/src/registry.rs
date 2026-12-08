@@ -2966,7 +2966,7 @@ fn resolve_gemma4(
         u64::from(spec.pooling_kernel_size),
     );
     let fits = if unified {
-        spec_patch * spec_kernel == patch * kernel
+        patch.checked_mul(kernel) == Some(spec_patch * spec_kernel)
     } else {
         (spec_patch, spec_kernel) == (patch, kernel)
     };
@@ -4165,6 +4165,11 @@ mod tests {
         let patch_14 = GEMMA4_PROCESSOR.replace(r#""patch_size": 16"#, r#""patch_size": 14"#);
         let vision_kernel_2 =
             GEMMA4_CONFIG.replace('}', r#", "vision_config": {"pooling_kernel_size": 2}}"#);
+        // 4611686018427387916 * 4 wraps to 48 in u64.
+        let unified_wrap = unified_config.replace(
+            '}',
+            r#", "vision_config": {"patch_size": 4611686018427387916, "pooling_kernel_size": 4}}"#,
+        );
         assert_eq!(
             resolved(&vision_kernel_2, &kernel_2(GEMMA4_PROCESSOR)).unwrap(),
             Gemma4Spec {
@@ -4180,6 +4185,7 @@ mod tests {
             (GEMMA4_CONFIG, &patch_14),
             (&unified_config, &kernel_2(&unified)),
             (&vision_kernel_2, GEMMA4_PROCESSOR),
+            (&unified_wrap, &unified),
         ] {
             assert!(matches!(
                 resolved(config, processor),
