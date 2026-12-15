@@ -333,7 +333,7 @@ The engine scatters the ViT's 12 output embeddings into positions `2..14`
 | per video, Gemma 4 | `plan_frames` (the row above), then `process_item` or `process_items`, `layout_with_text` | the decoded frames, their source indices and fps, and a `TextEncoder` → `[frames, max_soft_tokens * 9, 768]` features, `video_position_ids` and the expanded prompt; needs a `Gemma4Spec.video` (§16) |
 | per video, HY4-VL | `plan_frames` (the row above), then `process_item`, `layout_with_text`, `positions_with_features` | the decoded frames, their source indices and fps, and a `TextEncoder` → features, grid, timestamps, expanded prompt and M-RoPE; needs a `HyV4VlSpec.video` (§17) |
 | per video, a pre-resize that keeps an even frame count | `plan_frames` with `CountRule::FloorToFactor(2)` and `Rounding::TruncF64Unique`, then `models::qwen_vl::VideoPreResize::resize` | the kept frame count and the decoded frame size (after any rotation, not the coded size) → the size that the frames get before the Qwen3-VL processor sizes them again |
-| per video, Nemotron 3.5 Super VL and Nemotron 3 Nano Omni | `rewrite_prompt`, `process_items`, `layout_with_text`; `NemotronVlProcessor::rewrite_video_prompt` and `video_layout` from metadata | sampled frames, their source indices and fps, and a `TextEncoder` that can decode → features and expanded prompt (§8); needs a `NemotronVlSpec.video` |
+| per video, Nemotron 3.5 Super VL and Nemotron 3 Nano Omni | `rewrite_prompt_with_media`, `process_items`, `layout_with_text`; `NemotronVlProcessor::rewrite_video_prompt` and `video_layout` from metadata | sampled frames, their source indices and fps, and a `TextEncoder` that can decode → features and expanded prompt (§8); needs a `NemotronVlSpec.video` |
 
 `fit` is optional: `None` keeps the selected frames at the source size;
 `FrameResize` is a fixed size, `models::qwen_vl::Qwen3VlVideoFit` the
@@ -458,7 +458,7 @@ with the host. No SHM transport changes are part of this crate.
 only when the crate runs the whole pipeline for that modality: decode,
 resize, patch, the token count and the named fields below. On
 `Err(Unsupported)`, the host uses its own path. The entry holds the facts that
-a host reads at load (`marker`, `reads_alpha`, `sample_rate`), in place of a
+a host reads at load (`marker`, `reads_alpha`, `sample_rate`, `around`), in place of a
 match on the family. `MmFamilyProcessor::engine_fields(item)` names the inputs
 of one processed item as the model reads them, each with a layout (`Batched`,
 `Flat` or `List`) and a placement. They depend on that item alone, so a host
@@ -1023,17 +1023,18 @@ can stay longer than the context. With `request_budget = per_image`, the patch
 budget of each image depends on the number of images in the call. As a result:
 
 - An engine calls `process_items(input_ids, media)` with the ids of the
-  request; a placeholder count that differs from the image count is
-  `InvalidInput`. `process_item` returns `Unsupported`: one image alone has
-  no request to size it by.
+  request. It sizes the items it gets, as vLLM does with the items that its
+  processor cache lacks. The layout refuses a placeholder count that differs
+  from the item count (`InvalidInput`). `process_item` returns
+  `Unsupported`: one image alone has no request to size it by.
 - With videos, the host first calls `rewrite_prompt(input_ids, modalities,
   text)` and expands the ids it returns. The chat template writes
   `video_context_token` (`<video>`) as text, not as one token. The family
   replaces the first one per video with `<image>` and encodes the text
   between (`prompt = split_spans`). `text` must implement `decode`.
   With `prompt = inline_replacement`, `rewrite_prompt` returns `Unsupported`
-  for a video, and the host calls `NemotronVlProcessor::rewrite_video_prompt(input_ids,
-  videos, text)` with the request's videos instead. It puts `VIDEO_SLOT_MARKER`,
+  for a video, and the host calls `rewrite_prompt_with_media(input_ids, media, text)`
+  with each item's metadata instead. It puts `VIDEO_SLOT_MARKER`,
   an id that no tokenizer gives, at each video, so a literal `<image>` in the
   text stays text. It first replaces the first run of the ids of `<video>` for
   each video. When the prompt holds fewer runs, it takes the text path. The
