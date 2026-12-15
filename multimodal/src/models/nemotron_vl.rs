@@ -53,7 +53,7 @@ use crate::video::evs_retained_tokens;
 use crate::{MmError, Result};
 
 /// How an image's tile size follows its pixel size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NemotronVlTileRule {
     /// The closest patch grid, scaled into the patch limit. With
@@ -75,7 +75,7 @@ pub enum NemotronVlTileRule {
 }
 
 /// How the images of a request share `max_model_len`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NemotronVlBudget {
     /// Every image gets the same patch limit, and no image shrinks for the
@@ -97,7 +97,7 @@ pub enum NemotronVlBudget {
 }
 
 /// Where the video `<image>` tokens that EVS keeps go, with `pruning_rate > 0`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NemotronVlPrunedTokens {
     /// An even share in each frame group, and the remainder in the last group.
@@ -109,7 +109,7 @@ pub enum NemotronVlPrunedTokens {
 }
 
 /// The frame labels of a video whose fps is 0 (unknown).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NemotronVlMissingFps {
     /// Labels without a time. Parity reference: the checkpoint's HF remote code.
@@ -122,7 +122,7 @@ pub enum NemotronVlMissingFps {
 }
 
 /// How the prompt holds each video before its layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NemotronVlVideoPrompt {
     /// [`MmFamilyProcessor::rewrite_prompt`] puts `<image>` at each video, and
@@ -138,7 +138,7 @@ pub enum NemotronVlVideoPrompt {
 
 /// Resolved parameters. The host sets the rule fields and `max_model_len`
 /// for the context it serves.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NemotronVlSpec {
     /// `<image>`: the chat-template placeholder and the expanded feature id.
@@ -179,7 +179,7 @@ impl NemotronVlSpec {
 }
 
 /// Video parameters, from the checkpoint's processor files or `config.json`.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NemotronVlVideoSpec {
     /// Frames per group: `video_temporal_patch_dim` in the processor files,
@@ -1523,7 +1523,7 @@ fn feature_buffer(len: Option<usize>) -> Result<Vec<u16>> {
 /// The video rules of a covered profile. They come from the whole profile, not
 /// from one field, so a new profile states its own.
 #[derive(Clone, Copy, Debug, Default)]
-struct VideoRules {
+pub(crate) struct VideoRules {
     /// The processor expands only the first video of a prompt.
     first_video_only: bool,
     /// The processor writes every video token, so `pruning_rate` must be 0.
@@ -1539,7 +1539,7 @@ struct VideoRules {
     embeds_pruned_replacement: bool,
 }
 
-fn check_profile(spec: &NemotronVlSpec) -> Result<VideoRules> {
+pub(crate) fn check_profile(spec: &NemotronVlSpec) -> Result<VideoRules> {
     let video = (spec.video.as_ref()).map(|video| {
         let pruned_tokens = (video.pruning_rate > 0.0).then_some(video.pruned_tokens);
         (pruned_tokens, video.missing_fps, video.prompt)
