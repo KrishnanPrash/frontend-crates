@@ -6,9 +6,31 @@
 use crate::{MmError, Result};
 use std::io::{Read, Seek, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How a run differs from the image and audio default.
+pub(crate) struct Options<'a> {
+    /// Wall-clock limit of the run.
+    pub timeout: Duration,
+    /// Hand the output on in pieces of this many bytes as it arrives, rather
+    /// than whole at the end, so that it is not all held at once.
+    pub piece: Option<usize>,
+    /// Options for the input, given before it.
+    pub input: &'a [&'a str],
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self {
+            timeout: TIMEOUT,
+            piece: None,
+            input: &[],
+        }
+    }
+}
 
 /// Keep the input seekable (e.g. MP4 with its index last) without handing the
 /// child a path. The forced demuxer and fd protocol prevent nested file/URL
@@ -20,6 +42,25 @@ pub(crate) fn run(
     max_output: usize,
     args: &[&str],
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let options = Options::default();
+    run_with(probe, format, data, max_output, args, &options, |all| {
+        out = all;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// [`run`] under `options`, giving the output to `take`.
+pub(crate) fn run_with(
+    probe: bool,
+    format: &str,
+    data: &[u8],
+    max_output: usize,
+    args: &[&str],
+    options: &Options<'_>,
+    mut take: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let internal = |e| MmError::internal_with_source("media codec I/O failed", e);
     let mut input = tempfile::tempfile().map_err(internal)?;
     input.write_all(data).map_err(internal)?;
@@ -52,6 +93,7 @@ pub(crate) fn run(
         "-max_streams",
         "16",
     ]);
+    command.args(options.input);
     if !probe {
         command.args(["-threads", "1", "-max_pixels", "67108864", "-i", "fd:"]);
     }
@@ -91,14 +133,22 @@ pub(crate) fn run(
     })?;
     let stdout = child.stdout.take().expect("piped stdout");
     let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let piece = options.piece;
     let reader = std::thread::Builder::new()
         .name("dmm-codec-output".into())
         .spawn(move || {
-            let mut out = Vec::new();
-            let result = stdout
-                .take((max_output as u64).saturating_add(1))
-                .read_to_end(&mut out);
-            let _ = send.send(result.map(|_| out));
+            let mut stdout = stdout.take((max_output as u64).saturating_add(1));
+            loop {
+                let mut out = Vec::new();
+                let result = match piece {
+                    Some(len) => (&mut stdout).take(len as u64).read_to_end(&mut out),
+                    None => stdout.read_to_end(&mut out),
+                };
+                let more = piece.is_some() && matches!(result, Ok(1..));
+                if send.send(result.map(|_| out)).is_err() || !more {
+                    break;
+                }
+            }
         });
     let reader = match reader {
         Ok(reader) => reader,
@@ -108,21 +158,33 @@ pub(crate) fn run(
             return Err(internal(error));
         }
     };
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + options.timeout;
     let result = (|| {
-        let out = recv
-            .recv_timeout(TIMEOUT)
-            .map_err(|_| MmError::limit_exceeded("media: codec output deadline exceeded"))?
-            .map_err(internal)?;
-        if out.len() > max_output {
-            return Err(MmError::limit_exceeded(
-                "media: codec output limit exceeded",
-            ));
+        let mut len = 0;
+        loop {
+            let out = match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(out) => out.map_err(internal)?,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(MmError::limit_exceeded(
+                        "media: codec output deadline exceeded",
+                    ));
+                }
+            };
+            len += out.len();
+            if len > max_output {
+                return Err(MmError::limit_exceeded(
+                    "media: codec output limit exceeded",
+                ));
+            }
+            if !out.is_empty() {
+                take(out)?;
+            }
         }
         loop {
             if let Some(status) = child.try_wait().map_err(internal)? {
-                return if status.success() && !out.is_empty() {
-                    Ok(out)
+                return if status.success() && len > 0 {
+                    Ok(())
                 } else {
                     Err(MmError::invalid_input(
                         "media: container codec could not decode input",
@@ -139,6 +201,8 @@ pub(crate) fn run(
         let _ = child.kill();
         let _ = child.wait();
     }
+    // The reader may wait to hand on a piece that is no longer taken.
+    drop(recv);
     let _ = reader.join();
     result
 }
