@@ -57,6 +57,11 @@ type CuVideoParser = *mut c_void;
 type TcuUlong = u64;
 
 const CUDA_SUCCESS: CuResult = 0;
+/// Errors that say this host has no usable GPU or driver, not that the stream
+/// is bad: not initialised (3, 4), a stub libcuda (34), no device or an
+/// unusable one (46, 100, 101, 102), not supported here (801), and a driver
+/// that is not ready or does not match (802, 803, 804).
+const NO_USABLE_GPU: [CuResult; 11] = [3, 4, 34, 46, 100, 101, 102, 801, 802, 803, 804];
 
 // cudaVideoCodec
 const CODEC_H264: c_uint = 4;
@@ -393,6 +398,18 @@ fn check(code: CuResult, what: &str) -> Result<()> {
     }
 }
 
+/// [`check`] for the first calls of a decode, which find out whether the
+/// host has a usable GPU: where it has none, [`MmError::Unsupported`], so the
+/// stream moves to the next decoder tier.
+fn check_usable(code: CuResult, what: &str) -> Result<()> {
+    if NO_USABLE_GPU.contains(&code) {
+        return Err(MmError::unsupported(format!(
+            "{what} failed (CUDA error {code}): no usable NVIDIA GPU"
+        )));
+    }
+    check(code, what)
+}
+
 // ---------------------------------------------------------------------------
 // Decoding
 // ---------------------------------------------------------------------------
@@ -405,7 +422,7 @@ struct Context {
 impl Context {
     fn new(api: &'static Api) -> Result<Self> {
         // SAFETY: the context was retained in `load` and is never released.
-        check(
+        check_usable(
             unsafe { (api.cu_ctx_push_current)(api.context as CuContext) },
             "cuCtxPushCurrent",
         )?;
@@ -450,7 +467,7 @@ fn caps(api: &Api, codec: c_uint) -> Result<DecodeCaps> {
     caps.chroma_format = CHROMA_420;
     caps.bit_depth_minus8 = 0;
     // SAFETY: valid in/out struct; a CUDA context is current.
-    check(
+    check_usable(
         unsafe { (api.get_decoder_caps)(&mut caps) },
         "cuvidGetDecoderCaps",
     )?;
@@ -1292,6 +1309,30 @@ mod tests {
         ));
         assert_eq!(codec_type(VideoCodec::H264).unwrap(), CODEC_H264);
         assert_eq!(codec_type(VideoCodec::Av1).unwrap(), CODEC_AV1);
+        assert!(matches!(
+            codec_type(VideoCodec::Other),
+            Err(MmError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_host_without_a_usable_gpu_is_unsupported_and_other_errors_are_not() {
+        // 100 is what cuvidGetDecoderCaps returns where libcuda loads but its
+        // kernel driver does not match (NVML: driver/library version mismatch).
+        let e = check_usable(100, "cuvidGetDecoderCaps").unwrap_err();
+        assert!(matches!(e, MmError::Unsupported { .. }), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "cuvidGetDecoderCaps failed (CUDA error 100): no usable NVIDIA GPU"
+        );
+        for code in [1, 2, 200, 999] {
+            let e = check_usable(code, "cuvidGetDecoderCaps").unwrap_err();
+            assert!(matches!(e, MmError::Internal { .. }), "{code}: {e:?}");
+        }
+        // Once the GPU is in use, a failure is an error, not a move to the CPU.
+        let e = check(801, "cuvidDecodePicture").unwrap_err();
+        assert_eq!(e.to_string(), "cuvidDecodePicture failed (CUDA error 801)");
+        assert!(check_usable(CUDA_SUCCESS, "cuCtxPushCurrent").is_ok());
     }
 
     #[test]
